@@ -3,6 +3,7 @@ import hmac
 import json
 import os
 import time
+from urllib.parse import urlparse
 from fastapi import FastAPI, HTTPException, Request
 import httpx
 
@@ -23,6 +24,30 @@ def get_required_env(name: str) -> str:
 def get_webhook_secret() -> str:
     env_secret = os.environ.get("ORB5M_DEMO_WEBHOOK_SECRET", "").strip()
     return env_secret or DEFAULT_WEBHOOK_SECRET
+
+
+def get_proxy_url() -> str | None:
+    proxy = os.environ.get("BYBIT_PROXY_URL", "").strip()
+    return proxy or None
+
+
+def describe_proxy(proxy_url: str | None) -> dict:
+    if not proxy_url:
+        return {"enabled": False}
+    parsed = urlparse(proxy_url)
+    return {
+        "enabled": True,
+        "scheme": parsed.scheme or None,
+        "host": parsed.hostname or None,
+        "port": parsed.port or None,
+    }
+
+
+def build_bybit_client() -> httpx.AsyncClient:
+    proxy_url = get_proxy_url()
+    if proxy_url:
+        return httpx.AsyncClient(timeout=15, proxy=proxy_url)
+    return httpx.AsyncClient(timeout=15)
 
 
 def sign_v5(api_key: str, api_secret: str, timestamp_ms: str, recv_window: str, payload: str) -> str:
@@ -56,10 +81,12 @@ def health():
     return {
         "status": "ok",
         "service": "orb5m_demo",
+        "proxy": describe_proxy(get_proxy_url()),
         "env_present": {
             "ORB5M_DEMO_API_KEY": bool(os.environ.get("ORB5M_DEMO_API_KEY", "").strip()),
             "ORB5M_DEMO_API_SECRET": bool(os.environ.get("ORB5M_DEMO_API_SECRET", "").strip()),
             "ORB5M_DEMO_WEBHOOK_SECRET": bool(os.environ.get("ORB5M_DEMO_WEBHOOK_SECRET", "").strip()),
+            "BYBIT_PROXY_URL": bool(get_proxy_url()),
         },
     }
 
@@ -100,12 +127,16 @@ async def webhook_orb5m_demo(req: Request):
     }
     body = json.dumps(order_payload, separators=(",", ":"))
 
-    async with httpx.AsyncClient(timeout=15) as client:
-        resp = await client.post(
-            f"{DEMO_BASE}/v5/order/create",
-            content=body,
-            headers=auth_headers(body),
-        )
+    try:
+        async with build_bybit_client() as client:
+            resp = await client.post(
+                f"{DEMO_BASE}/v5/order/create",
+                content=body,
+                headers=auth_headers(body),
+            )
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"Bybit proxy/network error: {type(exc).__name__}")
+
     return await safe_json(resp)
 
 
@@ -113,12 +144,17 @@ async def webhook_orb5m_demo(req: Request):
 async def cancel_all(symbol: str = "BTCUSDT"):
     clean_symbol = symbol.replace(".P", "")
     body = json.dumps({"category": "linear", "symbol": clean_symbol}, separators=(",", ":"))
-    async with httpx.AsyncClient(timeout=15) as client:
-        resp = await client.post(
-            f"{DEMO_BASE}/v5/order/cancel-all",
-            content=body,
-            headers=auth_headers(body),
-        )
+
+    try:
+        async with build_bybit_client() as client:
+            resp = await client.post(
+                f"{DEMO_BASE}/v5/order/cancel-all",
+                content=body,
+                headers=auth_headers(body),
+            )
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"Bybit proxy/network error: {type(exc).__name__}")
+
     return await safe_json(resp)
 
 
@@ -126,11 +162,16 @@ async def cancel_all(symbol: str = "BTCUSDT"):
 async def realized_pnl(symbol: str = "BTCUSDT", limit: int = 50):
     clean_symbol = symbol.replace(".P", "")
     query = f"category=linear&symbol={clean_symbol}&limit={limit}"
-    async with httpx.AsyncClient(timeout=15) as client:
-        resp = await client.get(
-            f"{DEMO_BASE}/v5/position/closed-pnl?{query}",
-            headers=auth_headers(query),
-        )
+
+    try:
+        async with build_bybit_client() as client:
+            resp = await client.get(
+                f"{DEMO_BASE}/v5/position/closed-pnl?{query}",
+                headers=auth_headers(query),
+            )
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"Bybit proxy/network error: {type(exc).__name__}")
+
     payload = await safe_json(resp)
     if payload.get("retCode") not in (0, None):
         return {"bybit_error": payload}
